@@ -4,7 +4,7 @@ import {
   receiveMessageOnPort,
 } from 'node:worker_threads'
 import type { SerializationType } from 'node:child_process'
-import { once, EventEmitterAsyncResource } from 'node:events'
+import { EventEmitterAsyncResource } from 'node:events'
 import { AsyncResource } from 'node:async_hooks'
 import { fileURLToPath, URL } from 'node:url'
 import { inspect, types } from 'node:util'
@@ -466,6 +466,8 @@ class WorkerInfo extends AsynchronouslyCreatedResource {
   shouldRecycle?: boolean
   filename?: string | null
   teardown?: string
+  destroyPromise: Promise<void> | null = null
+  private cancelTeardown: (() => void) | null = null
 
   constructor(
     worker: TinypoolWorker,
@@ -493,33 +495,63 @@ class WorkerInfo extends AsynchronouslyCreatedResource {
     )
   }
 
-  async destroy(timeout?: number): Promise<void> {
+  destroy(timeout?: number, runTeardown = true): Promise<void> {
+    if (this.destroyPromise !== null) {
+      if (!runTeardown && this.cancelTeardown !== null) {
+        const cancel = this.cancelTeardown
+        this.cancelTeardown = null
+        cancel()
+      }
+      return this.destroyPromise
+    }
+
+    this.clearIdleTimeout()
+    this.destroyPromise = this._destroy(timeout, runTeardown)
+    return this.destroyPromise
+  }
+
+  private async _destroy(timeout?: number, runTeardown = true): Promise<void> {
+    let teardownError: unknown = null
+
+    if (runTeardown && this.teardown && this.filename) {
+      const { teardown, filename } = this
+
+      try {
+        await new Promise((resolve, reject) => {
+          this.cancelTeardown = () => resolve(undefined)
+          this.postTask(
+            new TaskInfo(
+              {},
+              [],
+              filename,
+              teardown,
+              (error, result) => {
+                this.cancelTeardown = null
+                if (error) {
+                  reject(error)
+                } else {
+                  resolve(result)
+                }
+              },
+              null,
+              1,
+              undefined
+            )
+          )
+        })
+      } catch (err) {
+        this.cancelTeardown = null
+        teardownError = err
+      }
+    }
+
     let resolve: () => void
-    let reject: (err: Error) => void
+    let reject: (err: unknown) => void
 
     const ret = new Promise<void>((res, rej) => {
       resolve = res
       reject = rej
     })
-
-    if (this.teardown && this.filename) {
-      const { teardown, filename } = this
-
-      await new Promise((resolve, reject) => {
-        this.postTask(
-          new TaskInfo(
-            {},
-            [],
-            filename,
-            teardown,
-            (error, result) => (error ? reject(error) : resolve(result)),
-            null,
-            1,
-            undefined
-          )
-        )
-      })
-    }
 
     const timer = timeout
       ? setTimeout(
@@ -528,7 +560,7 @@ class WorkerInfo extends AsynchronouslyCreatedResource {
         )
       : null
 
-    void this.worker.terminate().then(() => {
+    const finish = (err?: unknown) => {
       if (timer !== null) {
         clearTimeout(timer)
       }
@@ -540,8 +572,23 @@ class WorkerInfo extends AsynchronouslyCreatedResource {
       }
       this.taskInfos.clear()
 
-      resolve()
-    })
+      if (err !== undefined) {
+        reject(err)
+      } else if (teardownError !== null) {
+        reject(teardownError)
+      } else {
+        resolve()
+      }
+    }
+
+    try {
+      void this.worker.terminate().then(
+        () => finish(),
+        (err) => finish(err)
+      )
+    } catch (err) {
+      finish(err)
+    }
 
     return ret
   }
@@ -637,7 +684,13 @@ class WorkerInfo extends AsynchronouslyCreatedResource {
   }
 
   currentUsage(): number {
-    if (this.isRunningAbortableTask()) return Infinity
+    if (
+      this.shouldRecycle ||
+      this.destroyPromise !== null ||
+      this.isRunningAbortableTask()
+    ) {
+      return Infinity
+    }
     return this.taskInfos.size
   }
 }
@@ -654,6 +707,9 @@ class ThreadPool {
   inProcessPendingMessages: boolean = false
   startingUp: boolean = false
   workerFailsDuringBootstrap: boolean = false
+  destroyGeneration: number = 0
+  destroyPromise: Promise<void> | null = null
+  pendingRemovals: Set<Promise<void>> = new Set()
 
   constructor(publicInterface: Tinypool, options: Options) {
     this.publicInterface = publicInterface
@@ -703,8 +759,10 @@ class ThreadPool {
     this.startingUp = false
   }
   _ensureEnoughWorkersForTaskQueue(): void {
+    const pendingTasks = this.taskQueue.size + this.skipQueue.length
     while (
-      this.workers.size < this.taskQueue.size &&
+      this.destroyPromise === null &&
+      this.workers.size < pendingTasks &&
       this.workers.size < this.options.maxThreads
     ) {
       this._addNewWorker()
@@ -718,7 +776,10 @@ class ThreadPool {
   }
 
   _ensureMinimumWorkers(): void {
-    while (this.workers.size < this.options.minThreads) {
+    while (
+      this.destroyPromise === null &&
+      this.workers.size < this.options.minThreads
+    ) {
       this._addNewWorker()
     }
   }
@@ -763,8 +824,12 @@ class ThreadPool {
       workerInfo.taskInfos.delete(taskId)
 
       // Mark worker as available if it's not about to be removed
-      if (!this.shouldRecycleWorker(taskInfo)) {
-        this.workers.maybeAvailable(workerInfo)
+      if (workerInfo.destroyPromise === null) {
+        if (this.shouldRecycleWorker(taskInfo)) {
+          workerInfo.shouldRecycle = true
+        } else {
+          this.workers.maybeAvailable(workerInfo)
+        }
       }
 
       /* istanbul ignore if */
@@ -836,15 +901,19 @@ class ThreadPool {
       workerInfo.taskInfos.clear()
 
       // Remove the worker from the list and potentially start a new Worker to
-      // replace the current one.
-      void this._removeWorker(workerInfo)
-
-      if (workerInfo.isReady() && !this.workerFailsDuringBootstrap) {
-        this._ensureMinimumWorkers()
-      } else {
-        // Do not start new workers over and over if they already fail during
-        // bootstrap, there's no point.
-        this.workerFailsDuringBootstrap = true
+      // replace the current one. Skip teardown because the worker has already
+      // errored/exited.
+      const wasAlreadyRemoved = workerInfo.destroyPromise !== null
+      if (!wasAlreadyRemoved) {
+        void this._removeWorker(workerInfo, false)
+        if (workerInfo.isReady() && !this.workerFailsDuringBootstrap) {
+          this._ensureMinimumWorkers()
+          this._ensureEnoughWorkersForTaskQueue()
+        } else {
+          // Do not start new workers over and over if they already fail during
+          // bootstrap, there's no point.
+          this.workerFailsDuringBootstrap = true
+        }
       }
 
       if (taskInfos.length > 0) {
@@ -882,12 +951,25 @@ class ThreadPool {
     }
   }
 
-  _removeWorker(workerInfo: WorkerInfo): Promise<void> {
-    workerInfo.freeWorkerId()
+  _removeWorker(workerInfo: WorkerInfo, runTeardown = true): Promise<void> {
+    if (workerInfo.destroyPromise !== null) {
+      return workerInfo.destroy(this.options.terminateTimeout, runTeardown)
+    }
 
+    workerInfo.freeWorkerId()
     this.workers.delete(workerInfo)
 
-    return workerInfo.destroy(this.options.terminateTimeout)
+    const removal = workerInfo.destroy(
+      this.options.terminateTimeout,
+      runTeardown
+    )
+    this.pendingRemovals.add(removal)
+    const cleanup = () => {
+      this.pendingRemovals.delete(removal)
+    }
+    removal.then(cleanup, cleanup)
+
+    return removal
   }
 
   _onWorkerAvailable(workerInfo: WorkerInfo): void {
@@ -955,18 +1037,48 @@ class ThreadPool {
       name,
       (err: Error | null, result: any) => {
         this.completed++
-        if (err !== null) {
-          reject(err)
+        const settle = () => {
+          if (err !== null) {
+            reject(err)
+          } else {
+            resolve(result)
+          }
         }
 
         if (this.shouldRecycleWorker(taskInfo)) {
-          this._removeWorker(taskInfo.workerInfo!)
-            .then(() => this._ensureMinimumWorkers())
-            .then(() => this._ensureEnoughWorkersForTaskQueue())
-            .then(() => resolve(result))
-            .catch(reject)
+          const workerInfo = taskInfo.workerInfo!
+          workerInfo.shouldRecycle = true
+
+          // Wait for any sibling concurrent tasks on this worker to finish
+          // before terminating and replacing it.
+          if (workerInfo.taskInfos.size > 0) {
+            settle()
+            return
+          }
+
+          const destroyGeneration = this.destroyGeneration
+          const ensureWorkers = () => {
+            if (this.destroyGeneration === destroyGeneration) {
+              this._ensureMinimumWorkers()
+              this._ensureEnoughWorkersForTaskQueue()
+            }
+          }
+          this._removeWorker(workerInfo).then(
+            () => {
+              ensureWorkers()
+              settle()
+            },
+            (recycleErr) => {
+              ensureWorkers()
+              if (err !== null) {
+                reject(err)
+              } else {
+                reject(recycleErr)
+              }
+            }
+          )
         } else {
-          resolve(result)
+          settle()
         }
       },
       signal,
@@ -988,8 +1100,14 @@ class ThreadPool {
 
         if (taskInfo.workerInfo !== null) {
           // Already running: We cancel the Worker this is running on.
-          void this._removeWorker(taskInfo.workerInfo)
-          this._ensureMinimumWorkers()
+          // Skip teardown because the worker is being forcefully terminated
+          // mid-task.
+          const wasAlreadyRemoved = taskInfo.workerInfo.destroyPromise !== null
+          void this._removeWorker(taskInfo.workerInfo, false)
+          if (!wasAlreadyRemoved) {
+            this._ensureMinimumWorkers()
+            this._ensureEnoughWorkersForTaskQueue()
+          }
         } else {
           // Not yet running: Remove it from the queue.
           this.taskQueue.remove(taskInfo)
@@ -1058,13 +1176,18 @@ class ThreadPool {
   }
 
   shouldRecycleWorker(taskInfo?: TaskInfo): boolean {
+    const workerInfo = taskInfo?.workerInfo
+    if (!workerInfo || workerInfo.destroyPromise !== null) {
+      return false
+    }
+
     // Worker could be set to recycle by pool's imperative methods
-    if (taskInfo?.workerInfo?.shouldRecycle) {
+    if (workerInfo.shouldRecycle) {
       return true
     }
 
     // When `isolateWorkers` is enabled, remove the worker after task is finished
-    if (this.options.isolateWorkers && taskInfo?.workerInfo) {
+    if (this.options.isolateWorkers) {
       return true
     }
 
@@ -1072,8 +1195,7 @@ class ThreadPool {
     if (
       !this.options.isolateWorkers &&
       this.options.maxMemoryLimitBeforeRecycle !== undefined &&
-      (taskInfo?.workerInfo?.usedMemory || 0) >
-        this.options.maxMemoryLimitBeforeRecycle
+      (workerInfo.usedMemory || 0) > this.options.maxMemoryLimitBeforeRecycle
     ) {
       return true
     }
@@ -1093,7 +1215,28 @@ class ThreadPool {
     }
   }
 
-  async destroy() {
+  destroy(): Promise<void> {
+    if (this.destroyPromise !== null) {
+      return this.destroyPromise
+    }
+
+    const promise = this._destroy()
+    this.destroyPromise = promise
+    const clear = () => {
+      if (this.destroyPromise === promise) {
+        this.destroyPromise = null
+        if (this.taskQueue.size > 0 || this.skipQueue.length > 0) {
+          this._ensureEnoughWorkersForTaskQueue()
+        }
+      }
+    }
+    promise.then(clear, clear)
+    return promise
+  }
+
+  private async _destroy(): Promise<void> {
+    this.destroyGeneration++
+
     while (this.skipQueue.length > 0) {
       const taskInfo: TaskInfo = this.skipQueue.shift() as TaskInfo
       taskInfo.done(new Error('Terminating worker thread'))
@@ -1103,16 +1246,25 @@ class ThreadPool {
       taskInfo.done(new Error('Terminating worker thread'))
     }
 
-    const exitEvents: Promise<any[]>[] = []
+    const priorRemovals = [...this.pendingRemovals]
+    const removals: Promise<void>[] = []
     while (this.workers.size > 0) {
       const [workerInfo] = this.workers
-      // @ts-expect-error -- TODO Fix
-      exitEvents.push(once(workerInfo.worker, 'exit'))
-      // @ts-expect-error -- TODO Fix
-      void this._removeWorker(workerInfo)
+      if (workerInfo) {
+        removals.push(this._removeWorker(workerInfo))
+      }
     }
 
-    await Promise.all(exitEvents)
+    const [, results] = await Promise.all([
+      Promise.allSettled(priorRemovals),
+      Promise.allSettled(removals),
+    ])
+
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        throw result.reason
+      }
+    }
   }
 
   async recycleWorkers(_options: Pick<Options, 'runtime'> = {}) {
@@ -1124,20 +1276,24 @@ class ThreadPool {
       this.options.runtime = options.runtime
     }
 
+    if (this.destroyPromise !== null) {
+      await this.destroyPromise.catch(() => {})
+      return
+    }
+
     // Worker's are automatically recycled when isolateWorkers is enabled.
     // Idle workers still need to be recycled if runtime changed
     if (this.options.isolateWorkers && !runtimeChanged) {
       return
     }
 
-    const exitEvents: Promise<any[]>[] = []
+    const destroyGeneration = this.destroyGeneration
+    const removals: Promise<void>[] = []
 
-    Array.from(this.workers).filter((workerInfo) => {
+    for (const workerInfo of Array.from(this.workers)) {
       // Remove idle workers
       if (workerInfo.currentUsage() === 0) {
-        // @ts-expect-error -- TODO Fix
-        exitEvents.push(once(workerInfo.worker, 'exit'))
-        void this._removeWorker(workerInfo)
+        removals.push(this._removeWorker(workerInfo))
       }
       // Mark on-going workers for recycling.
       // Note that we don't need to wait for these ones to finish
@@ -1145,16 +1301,26 @@ class ThreadPool {
       else {
         workerInfo.shouldRecycle = true
       }
-    })
+    }
 
-    await Promise.all(exitEvents)
+    const results = await Promise.allSettled(removals)
 
-    this._ensureMinimumWorkers()
+    if (this.destroyGeneration === destroyGeneration) {
+      this._ensureMinimumWorkers()
+      this._ensureEnoughWorkersForTaskQueue()
+    }
+
+    for (const result of results) {
+      if (result.status === 'rejected') {
+        throw result.reason
+      }
+    }
   }
 }
 
 class Tinypool extends EventEmitterAsyncResource {
   #pool: ThreadPool
+  #destroyed: boolean = false
 
   constructor(_options: Options = {}) {
     const options = withNullPrototype(_options)
@@ -1211,8 +1377,14 @@ class Tinypool extends EventEmitterAsyncResource {
   }
 
   async destroy() {
-    await this.#pool.destroy()
-    this.emitDestroy()
+    try {
+      await this.#pool.destroy()
+    } finally {
+      if (!this.#destroyed) {
+        this.#destroyed = true
+        this.emitDestroy()
+      }
+    }
   }
 
   get options(): FilledOptions {
