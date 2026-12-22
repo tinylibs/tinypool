@@ -653,7 +653,6 @@ class ThreadPool {
   start: number = performance.now()
   inProcessPendingMessages: boolean = false
   startingUp: boolean = false
-  workerFailsDuringBootstrap: boolean = false
 
   constructor(publicInterface: Tinypool, options: Options) {
     this.publicInterface = publicInterface
@@ -839,12 +838,19 @@ class ThreadPool {
       // replace the current one.
       void this._removeWorker(workerInfo)
 
-      if (workerInfo.isReady() && !this.workerFailsDuringBootstrap) {
+      if (workerInfo.isReady()) {
         this._ensureMinimumWorkers()
-      } else {
+        this._ensureEnoughWorkersForTaskQueue()
+      } else if (this.workers.size === 0) {
         // Do not start new workers over and over if they already fail during
-        // bootstrap, there's no point.
-        this.workerFailsDuringBootstrap = true
+        // bootstrap, there's no point. No worker is left to pick up the queued
+        // tasks, so fail them instead of leaving them pending.
+        while (this.skipQueue.length > 0) {
+          taskInfos.push(this.skipQueue.shift() as TaskInfo)
+        }
+        while (this.taskQueue.size > 0) {
+          taskInfos.push(this.taskQueue.shift() as TaskInfo)
+        }
       }
 
       if (taskInfos.length > 0) {
