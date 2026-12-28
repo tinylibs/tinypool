@@ -346,3 +346,29 @@ test('queued tasks can be cancelled', async () => {
     cancelledTasks: taskCount - 1,
   })
 })
+
+test('runs queued tasks after aborting the only active worker', async () => {
+  const pool = new Tinypool({
+    filename: resolve(__dirname, 'fixtures/eval.js'),
+    minThreads: 0,
+    maxThreads: 1,
+    idleTimeout: 60_000,
+  })
+
+  try {
+    // Warm up the worker so the abort targets a running task.
+    await pool.run('0')
+    const controller = new AbortController()
+    const running = pool.run('new Promise(() => {})', {
+      signal: controller.signal,
+    })
+    const queued = pool.run('42')
+    expect(pool.queueSize).toBe(1)
+
+    controller.abort()
+    await expect(running).rejects.toMatchObject({ name: 'AbortError' })
+    await expect(queued).resolves.toBe(42)
+  } finally {
+    await pool.destroy()
+  }
+})
