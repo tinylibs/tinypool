@@ -990,6 +990,7 @@ class ThreadPool {
           // Already running: We cancel the Worker this is running on.
           void this._removeWorker(taskInfo.workerInfo)
           this._ensureMinimumWorkers()
+          this._ensureEnoughWorkersForTaskQueue()
         } else {
           // Not yet running: Remove it from the queue.
           this.taskQueue.remove(taskInfo)
