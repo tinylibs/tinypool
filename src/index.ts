@@ -826,7 +826,7 @@ class ThreadPool {
       )
     })
 
-    worker.on('error', (err: Error) => {
+    const onWorkerError = (err: Error) => {
       // Work around the bug in https://github.com/nodejs/node/pull/33394
       worker.ref = () => {}
 
@@ -841,6 +841,7 @@ class ThreadPool {
 
       if (workerInfo.isReady() && !this.workerFailsDuringBootstrap) {
         this._ensureMinimumWorkers()
+        this._ensureEnoughWorkersForTaskQueue()
       } else {
         // Do not start new workers over and over if they already fail during
         // bootstrap, there's no point.
@@ -849,10 +850,25 @@ class ThreadPool {
 
       if (taskInfos.length > 0) {
         for (const taskInfo of taskInfos) {
+          // The failed worker was already removed, even in isolation mode.
+          taskInfo.workerInfo = null
           taskInfo.done(err, null)
         }
       } else {
         this.publicInterface.emit('error', err)
+      }
+    }
+
+    worker.on('error', onWorkerError)
+    worker.once('exit', (code) => {
+      // Intentional termination and prior errors already removed this worker.
+      if (
+        this.workers.readyItems.has(workerInfo) ||
+        this.workers.pendingItems.has(workerInfo)
+      ) {
+        // An exited worker cannot run a teardown task.
+        workerInfo.teardown = undefined
+        onWorkerError(new Error(`Worker exited unexpectedly with code ${code}`))
       }
     })
 
