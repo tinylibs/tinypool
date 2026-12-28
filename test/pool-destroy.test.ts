@@ -70,3 +70,30 @@ test('cleans up async resources', async () => {
   expect(ids.size).toBe(0)
   hook.disable()
 })
+
+test.each([
+  { code: 0, isolateWorkers: false },
+  { code: 1, isolateWorkers: true },
+])(
+  'drains the queue and closes after an unexpected thread exit (code $code)',
+  async ({ code, isolateWorkers }) => {
+    const pool = new Tinypool({
+      filename: resolve(__dirname, 'fixtures/eval.js'),
+      minThreads: 0,
+      maxThreads: 1,
+      useAtomics: false,
+      isolateWorkers,
+    })
+
+    try {
+      const exiting = pool.run(`process.exit(${code})`)
+      const queued = pool.run('42')
+
+      await expect(exiting).rejects.toThrow('Worker exited unexpectedly')
+      await expect(queued).resolves.toBe(42)
+    } finally {
+      await pool.destroy()
+    }
+    expect(pool.threads).toHaveLength(0)
+  }
+)
